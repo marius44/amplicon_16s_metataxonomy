@@ -1,0 +1,358 @@
+PIPELINE QIIME2 2024.10 | Illumina 16S | Triplicados biologicos
+Guia de ejecucion por bloques en Nautilus
+================================================================
+Ejecutar un bloque a la vez en Bash, no ejecutar este TXT completo.
+Supuestos: FASTQ demultiplexados, paired-end, una corrida de Illumina.
+Si hay varias corridas, procesar DADA2 por corrida y combinar tablas y
+secuencias representativas compatibles despues del denoising.
+Cada individuo constituye una muestra: NO sumar ni promediar sus ASVs.
+Si el tratamiento se aplica a un tanque/jaula compartido, confirmar que
+la unidad experimental no sea el tanque/jaula; tres individuos del mismo
+recipiente no necesariamente son tres replicas experimentales independientes.
+No se conocen primers, longitud de lecturas ni region amplificada: los
+parametros correspondientes deben definirse antes de continuar.
+
+01. ENTORNO Y DIRECTORIOS
+----------------------------------------------------------------
+# Dentro del servidor activar el entorno conda:
+conda activate qiime2-amplicon-2024.10
+
+
+qiime info
+PROJECT="$HOME/TU_RUTA/qiime_16s_illumina"
+echo $PROJECT
+mkdir -p "$PROJECT"
+
+cd "$PROJECT"
+mkdir -p raw_data manifest metadata qc demux trimmed asv taxonomy tree diversity statistics export logs asv_trimmed 
+THREADS=39
+
+# Ajustar hilos segun disponibilidad del servidor; no usar todos los CPUs.
+qiime info > logs/qiime-info.txt
+conda list --explicit > logs/conda-explicit.txt
+
+# Copiar o enlazar FASTQ reales en raw_data/ (sin modificar originales).
+ln -s /home/user/Escritorio/ejemplo_erik/*.fastq.gz /home/user/Escritorio/ejemplo_erik/qiime_16s_illumina/raw_data/
+
+ls -lh raw_data/
+
+02. MANIFEST Y METADATA
+----------------------------------------------------------------
+# Ejemplo: archivos Control-01_R1.fastq.gz y Control-01_R2.fastq.gz.
+# R1/R2 en los nombres son direcciones de lectura, NO replicas biologicas.
+# Si los nombres reales son distintos, adaptar el patron del siguiente bloque.
+
+# Generar manifest automaticamente (requiere pares con sufijos _R1/_R2.fastq.gz).
+python - <<'PY'
+from pathlib import Path
+import csv
+
+p = Path('raw_data')
+
+f = {
+    x.name[:-len('_R1_001.fastq.gz')]: x.resolve()
+    for x in p.glob('*_R1_001.fastq.gz')
+}
+
+r = {
+    x.name[:-len('_R2_001.fastq.gz')]: x.resolve()
+    for x in p.glob('*_R2_001.fastq.gz')
+}
+
+print('Archivos forward:', len(f))
+print('Archivos reverse:', len(r))
+
+if not f or not r:
+    raise SystemExit('ERROR: No se encontraron archivos FASTQ compatibles.')
+
+if f.keys() != r.keys():
+    raise SystemExit(
+        f'Pares ausentes o nombres incompatibles.\n'
+        f'Solo forward: {f.keys()-r.keys()}\n'
+        f'Solo reverse: {r.keys()-f.keys()}'
+    )
+
+with open('manifest/manifest.tsv', 'w', newline='') as out:
+    w = csv.writer(out, delimiter='\t', lineterminator='\n')
+    w.writerow([
+        'sample-id',
+        'forward-absolute-filepath',
+        'reverse-absolute-filepath'
+    ])
+    for s in sorted(f):
+        w.writerow([s, f[s], r[s]])
+
+print('Muestras:', len(f))
+print('Manifest generado correctamente.')
+PY
+
+cat manifest/manifest.tsv
+
+# Crear metadata real, separada por TAB, no espacios.
+nano metadata/sample_metadata.tsv
+
+# Ejemplo (no copiar IDs si no corresponden a los archivos reales):
+# sample-id\tTratamiento\tIndividuo\tReplica
+# Control-01\tControl\tI01\t1
+# Control-02\tControl\tI02\t2
+# Control-03\tControl\tI03\t3
+# TratA-01\tTratA\tI04\t1
+# TratA-02\tTratA\tI05\t2
+# TratA-03\tTratA\tI06\t3
+# Las secuencias \t del ejemplo representan tabuladores reales.
+# Agregar lote, sexo, tiempo, tanque, etc. si corresponde.
+
+## Controles negativos: identificarlos explicitamente; no tratarlos como individuos.
+#python - <<'PY'
+#import csv
+#from collections import Counter
+#with open('manifest/manifest.tsv') as f: a=list(csv.DictReader(f,delimiter='\t'))
+#with open('metadata/sample_metadata.tsv') as f: b=list(csv.DictReader(f,delimiter='\t'))
+#x=[i['sample-id'] for i in a]; y=[i['sample-id'] for i in b if not i['sample-#id'].startswith('#')]
+#assert len(y)==len(set(y)), 'IDs duplicados en metadata'
+#assert set(x)==set(y), (set(x)-set(y),set(y)-set(x))
+#print(Counter(i['Tratamiento'] for i in b if not i['sample-id'].startswith('#')))
+#PY
+qiime metadata tabulate --m-input-file metadata/sample_metadata.tsv --o-visualization metadata/sample_metadata.qzv
+
+03. QC INICIAL (FastQC/MultiQC opcionales, en entorno que los tenga)
+----------------------------------------------------------------
+# Si estan instalados:
+fastqc -t "$THREADS" -o qc raw_data/*.fastq.gz
+multiqc qc -o qc
+# Revisar qc/multiqc_report.html: longitud, calidad, adaptadores, diferencias.
+# La duplicacion elevada puede ser normal en amplicones.
+# Reactivar QIIME2 si se cambio de entorno.
+conda activate qiime2-amplicon-2024.10
+
+04. IMPORTACION Y CALIDAD
+----------------------------------------------------------------
+qiime tools import \
+  --type 'SampleData[PairedEndSequencesWithQuality]' \
+  --input-path manifest/manifest.tsv \
+  --input-format PairedEndFastqManifestPhred33V2 \
+  --output-path demux/paired-end-demux.qza
+
+qiime demux summarize \
+  --i-data demux/paired-end-demux.qza \
+  --o-visualization demux/paired-end-demux.qzv
+
+# Abrir QZV localmente con qiime tools view o descargar a la laptop y usar
+# https://view.qiime2.org/ si las politicas de datos lo permiten.
+# PAUSA: identificar calidad y longitud de ambos extremos.
+
+05. ELIMINACION DE PRIMERS (solo si estan presentes)
+----------------------------------------------------------------
+# Confirmar secuencias de primers con proveedor. Usar orientacion 5'->3'
+# del primer forward y reverse tal como aparecen al inicio de R1 y R2.
+# Si hay read-through/adaptadores residuales, ajustar recorte adicional.
+# Ejecutar SOLO si los primers estan presentes:
+
+qiime cutadapt trim-paired \
+  --i-demultiplexed-sequences demux/paired-end-demux.qza \
+  --p-front-f '^CCTACGGGNGGCWGCAG' \ # ESTOS SON DE V3-V4
+  --p-front-r '^GACTACHVGGGTATCTAATCC' \
+  --p-error-rate 0.1 \
+  --p-no-indels \
+  --p-match-adapter-wildcards \
+  --p-discard-untrimmed \
+  --p-cores 24 \
+  --o-trimmed-sequences trimmed/trimmed-seqs.qza \
+  --verbose 2>&1 | tee logs/cutadapt.log
+
+qiime demux summarize --i-data trimmed/trimmed-seqs.qza --o-visualization trimmed/trimmed-seqs.qzv
+INPUT=trimmed/trimmed-seqs.qza
+
+
+# ALTERNATIVA si los primers ya fueron eliminados: omitir los comandos
+# anteriores de Cutadapt y ejecutar solamente esta asignacion:
+# INPUT=demux/paired-end-demux.qza
+# PAUSA: revisar porcentaje de primers detectados; no descartar pares sin
+# primer hasta confirmar estructura/orientacion y procesamiento previo.
+
+06. DADA2: ASVs, UNION DE PARES Y ELIMINACION DE QUIMERAS
+----------------------------------------------------------------
+# Definir longitudes DESPUES del recorte de primers, segun QZV.
+# Solapamiento teorico = truncF + truncR - longitud amplicon sin primers.
+# Minimo 12 nt; preferir margen de 20-30 nt o mayor considerando variacion.
+# No forzar union si no hay solapamiento. Evaluar estrategia single-end.
+
+#read -r -p 'Longitud forward a conservar: ' TRUNC_F
+
+#read -r -p 'Longitud reverse a conservar: ' TRUNC_R
+
+#printf 'INPUT=%s\nTRUNC_F=%s\nTRUNC_R=%s\n' "$INPUT" "$TRUNC_F" "$TRUNC_R" > logs/dada2-#parameters.txt
+
+qiime dada2 denoise-paired \
+  --i-demultiplexed-seqs trimmed/trimmed-seqs.qza \
+  --p-trim-left-f 0 \
+  --p-trim-left-r 0 \
+  --p-trunc-len-f 0 \
+  --p-trunc-len-r 0 \
+  --p-max-ee-f 2 \
+  --p-max-ee-r 2 \
+  --p-chimera-method consensus \
+  --p-n-threads 24 \
+  --o-table asv_trimmed/table.qza \
+  --o-representative-sequences asv_trimmed/rep-seqs.qza \
+  --o-denoising-stats asv_trimmed/denoising-stats.qza \
+  --verbose 2>&1 | tee logs/dada2_trimmed.log
+
+qiime metadata tabulate --m-input-file asv_trimmed/denoising-stats.qza --o-visualization asv_trimmed/denoising-stats.qzv
+
+qiime feature-table summarize --i-table asv_trimmed/table.qza --m-sample-metadata-file metadata/sample_metadata.tsv --o-visualization asv_trimmed/table.qzv
+
+qiime feature-table tabulate-seqs --i-data asv_trimmed/rep-seqs.qza --o-visualization asv_trimmed/rep-seqs.qzv
+
+# PAUSA: revisar input, filtered, denoised, merged, non-chimeric por individuo.
+# Perdidas en merging: comprobar solapamiento; perdidas en filtered: calidad.
+# No eliminar replicas por diferencias biologicas ni para mejorar significancia.
+# Si se repite DADA2, guardar resultados de cada intento en directorios distintos.
+
+07. TAXONOMIA SILVA
+----------------------------------------------------------------
+# Seleccionar clasificador compatible con QIIME2 2024.10, preferiblemente
+# entrenado para la region amplificada. No asumir ruta ni version instalada.
+
+qiime tools peek \
+  /data/databases/qiime2/silva/silva-138-99-nb-classifier.qza
+
+qiime feature-classifier classify-sklearn \
+  --i-classifier /data/databases/qiime2/silva/silva-138-99-nb-classifier.qza --i-reads asv_trimmed/rep-seqs.qza \
+  --p-n-jobs 8 --o-classification taxonomy/taxonomy.qza
+
+qiime metadata tabulate --m-input-file taxonomy/taxonomy.qza --o-visualization taxonomy/taxonomy.qzv
+
+qiime taxa barplot --i-table asv_trimmed/table.qza --i-taxonomy taxonomy/taxonomy.qza --m-metadata-file metadata/sample_metadata.tsv --o-visualization taxonomy/barplot-unfiltered.qzv
+
+# PAUSA: inspeccionar asignaciones, organelos, blancos y contaminantes.
+
+08. FILTRADO Y TABLA FINAL
+----------------------------------------------------------------
+# Ejemplo para excluir organelos; confirmar etiquetas reales de SILVA.
+# Si el objetivo incluye arqueas, conservarlas. No eliminar automaticamente
+# ASVs sin clasificacion o de baja abundancia.
+qiime taxa filter-table --i-table asv/table.qza --i-taxonomy taxonomy/taxonomy.qza --p-exclude mitochondria,chloroplast --o-filtered-table asv/table-taxfiltered.qza
+
+# Crear archivo con IDs de muestras biologicas a conservar (una columna).
+# Si NO hay controles ni muestras a excluir, usar:
+cp asv/table-taxfiltered.qza asv/table-final.qza
+
+# Si hay controles/exclusiones justificadas, sustituir el cp por:
+# qiime feature-table filter-samples --i-table asv/table-taxfiltered.qza --m-metadata-file metadata/biological_samples.tsv --o-filtered-table asv/table-final.qza
+
+# biological_samples.tsv: encabezado sample-id y una fila por ID retenido.
+# Evaluar contaminantes ANTES de retirar blancos (p.ej. decontam en R).
+qiime feature-table filter-seqs --i-data asv_trimmed/rep-seqs.qza --i-table asv/table-final.qza --o-filtered-data asv/rep-seqs-final.qza
+
+qiime feature-table summarize --i-table asv_trimmed/table-final.qza --m-sample-metadata-file metadata/sample_metadata.tsv --o-visualization asv_trimmed/table-final.qzv
+
+qiime taxa barplot --i-table asv_trimmed/table-final.qza --i-taxonomy taxonomy/taxonomy.qza --m-metadata-file metadata/sample_metadata.tsv --o-visualization taxonomy/barplot-final.qzv
+
+# Opcional: tablas de conteos agrupados por genero (nivel 6 en SILVA usual).
+qiime taxa collapse --i-table asv_trimmed/table-final.qza --i-taxonomy taxonomy/taxonomy.qza --p-level 6 --o-collapsed-table taxonomy/genus-table.qza
+
+09. ARBOL FILOGENETICO
+----------------------------------------------------------------
+qiime phylogeny align-to-tree-mafft-fasttree \
+  --i-sequences asv/rep-seqs-final.qza --p-n-threads "$THREADS" \
+  --o-alignment tree/aligned-rep-seqs.qza \
+  --o-masked-alignment tree/masked-aligned-rep-seqs.qza \
+  --o-tree tree/unrooted-tree.qza --o-rooted-tree tree/rooted-tree.qza
+
+10. RAREFACCION Y DIVERSIDAD
+----------------------------------------------------------------
+# Elegir maximo exploratorio usando frecuencias de table-final.qzv.
+read -r -p 'Profundidad maxima para curvas: ' MAX_DEPTH
+
+qiime diversity alpha-rarefaction --i-table asv_trimmed/table-final.qza --i-phylogeny tree/rooted-tree.qza --p-max-depth "${MAX_DEPTH:?}" --m-metadata-file metadata/sample_metadata.tsv --o-visualization diversity/alpha-rarefaction.qzv
+
+# PAUSA: revisar curvas y numero de individuos conservados por tratamiento.
+# Elegir profundidad que preserve los triplicados si es posible sin sacrificar
+# excesivamente cobertura. Documentar exclusiones y sensibilidad al umbral.
+read -r -p 'Profundidad final de rarefaccion: ' DEPTH
+printf 'sampling_depth=%s\n' "$DEPTH" > logs/rarefaction-parameters.txt
+
+qiime diversity core-metrics-phylogenetic \
+  --i-phylogeny tree/rooted-tree.qza --i-table asv/table-final.qza \
+  --p-sampling-depth "${DEPTH:?}" --m-metadata-file metadata/sample_metadata.tsv \
+  --output-dir diversity/core-metrics
+
+qiime feature-table summarize --i-table diversity/core-metrics/rarefied_table.qza --m-sample-metadata-file metadata/sample_metadata.tsv --o-visualization diversity/rarefied-table.qzv
+
+# Revisar IDs retenidos y PCoA Emperor. Un punto = un individuo.
+
+11. ESTADISTICA ALFA Y BETA
+----------------------------------------------------------------
+# Solo para individuos experimentalmente independientes, sin bloques ni
+# medidas repetidas. Si hay tanque/lote/tiempo, adaptar modelo en R.
+for METRIC in observed_features shannon evenness faith_pd; do
+  qiime diversity alpha-group-significance \
+    --i-alpha-diversity "diversity/core-metrics/${METRIC}_vector.qza" \
+    --m-metadata-file metadata/sample_metadata.tsv \
+    --o-visualization "statistics/${METRIC}-alpha-significance.qzv"
+done
+# Revisar comparaciones de Tratamiento (Kruskal-Wallis). Ajustar p por
+# comparaciones multiples (p.ej. BH) en R si se realizan varias pruebas.
+for METRIC in bray_curtis jaccard weighted_unifrac unweighted_unifrac; do
+  for METHOD in permanova permdisp; do
+    qiime diversity beta-group-significance \
+      --i-distance-matrix "diversity/core-metrics/${METRIC}_distance_matrix.qza" \
+      --m-metadata-file metadata/sample_metadata.tsv --m-metadata-column Tratamiento \
+      --p-method "$METHOD" --p-permutations 999 \
+      --o-visualization "statistics/${METRIC}-${METHOD}.qzv"
+  done
+done
+# Si hay >2 tratamientos, explorar comparaciones pareadas mediante --p-pairwise
+# con salidas nuevas. Con 3 vs 3 solo hay 20 asignaciones de etiquetas, y
+# para PERMANOVA de dos grupos balanceados los intercambios de etiquetas son
+# simetricos: la resolucion exacta minima tipica es 0.10. 999 permutaciones
+# no crean observaciones independientes. Reportar R2, pseudo-F y dispersion;
+# un PERMDISP no significativo con n=3 no demuestra dispersiones iguales.
+# Para multiples factores: vegan::adonis2 y betadisper con permutaciones
+# acordes al diseno. No usar el numero de reads/ASVs como n experimental.
+
+12. EXPORTAR PARA R / STAMP / MEGA
+----------------------------------------------------------------
+qiime tools export --input-path asv/table-final.qza --output-path export/asv
+qiime tools export --input-path taxonomy/taxonomy.qza --output-path export/taxonomy
+qiime tools export --input-path asv/rep-seqs-final.qza --output-path export/sequences
+qiime tools export --input-path tree/rooted-tree.qza --output-path export/tree
+qiime tools export --input-path asv/denoising-stats.qza --output-path export/denoising
+qiime tools export --input-path diversity/core-metrics/rarefied_table.qza --output-path export/rarefied
+cp metadata/sample_metadata.tsv export/
+# Preparar taxonomia BIOM (ID y taxonomia; convertir linajes en listas).
+python - <<'PY'
+import csv
+with open('export/taxonomy/taxonomy.tsv') as f, open('export/taxonomy/biom-taxonomy.tsv','w',newline='') as out:
+    r=csv.DictReader(f,delimiter='\t'); w=csv.writer(out,delimiter='\t',lineterminator='\n')
+    w.writerow(['#OTUID','taxonomy'])
+    for row in r: w.writerow([row['Feature ID'],row['Taxon']])
+PY
+biom add-metadata -i export/asv/feature-table.biom -o export/asv/feature-table-taxonomy.biom --observation-metadata-fp export/taxonomy/biom-taxonomy.tsv --sc-separated taxonomy
+biom convert -i export/asv/feature-table-taxonomy.biom -o export/asv/feature-table-taxonomy.tsv --to-tsv --header-key taxonomy
+for METRIC in bray_curtis jaccard weighted_unifrac unweighted_unifrac; do
+  qiime tools export --input-path "diversity/core-metrics/${METRIC}_distance_matrix.qza" --output-path "export/${METRIC}"
+done
+for METRIC in observed_features shannon evenness faith_pd; do
+  qiime tools export --input-path "diversity/core-metrics/${METRIC}_vector.qza" --output-path "export/${METRIC}"
+done
+# R: utilizar tabla NO rarefactada para abundancia diferencial (ANCOM-BC2
+# u otro metodo composicional apropiado); conservar metadata por individuo.
+# STAMP: verificar formato de perfil taxonomico requerido por su version;
+# el TSV de BIOM no necesariamente es un perfil STAMP listo para importar.
+# MEGA: utilizar FASTA/arbol Newick, no la tabla BIOM.
+
+13. REFERENCIAS Y LIMITACIONES
+----------------------------------------------------------------
+Documentacion version 2024.10:
+https://docs.qiime2.org/2024.10/tutorials/importing/
+https://docs.qiime2.org/2024.10/plugins/available/dada2/denoise-paired/
+https://docs.qiime2.org/2024.10/plugins/available/diversity/beta-group-significance/
+https://docs.qiime2.org/2024.10/plugins/available/diversity/core-metrics-phylogenetic/
+Callahan et al. (2016). DADA2. Nature Methods. doi:10.1038/nmeth.3869
+Callahan et al. (2017). Exact sequence variants should replace OTUs.
+ISME J. doi:10.1038/ismej.2017.119
+Revision estatica: no se ha ejecutado en Nautilus ni se han inspeccionado
+los FASTQ. Confirmar parametros y disponibilidad de programas y clasificador.
+================================================================
