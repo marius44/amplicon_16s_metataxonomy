@@ -312,16 +312,41 @@ done
 # Para multiples factores: vegan::adonis2 y betadisper con permutaciones
 # acordes al diseno. No usar el numero de reads/ASVs como n experimental.
 
+### PARA NUESTRO DISEÑO DE PLASTICOS
+
+CORE="diversity/core-metrics_8000"
+META="metadata/sample_metadata.tsv"
+GROUP="Tratamiento"
+GROUP="plastic"
+
+for METRIC in observed_features shannon evenness faith_pd; do   qiime diversity alpha-group-significance     --i-alpha-diversity "$CORE/${METRIC}_vector.qza"     --m-metadata-file "$META"     --o-visualization "statistics_2/${METRIC}-alpha-significance.qzv" done
+
+
+for METRIC in observed_features shannon evenness faith_pd; do   qiime diversity alpha-group-significance     --i-alpha-diversity "$CORE/${METRIC}_vector.qza"     --m-metadata-file "$META"     --o-visualization "statistics_2/${METRIC}-alpha-significance.qzv" done
+
+for METRIC in observed_features shannon evenness faith_pd; do   qiime diversity alpha-group-significance     --i-alpha-diversity "$CORE/${METRIC}_vector.qza"     --m-metadata-file "$META"     --o-visualization "statistics_2/${METRIC}-alpha-significance.qzv" done
+
+for METRIC in bray_curtis jaccard weighted_unifrac unweighted_unifrac; do   qiime diversity beta-group-significance     --i-distance-matrix "$CORE/${METRIC}_distance_matrix.qza"     --m-metadata-file "$META"     --m-metadata-column "$GROUP"     --p-method permanova     --p-permutations 999     --o-visualization "statistics_2/${METRIC}-permanova-global.qzv" done
+
+
 12. EXPORTAR PARA R / STAMP / MEGA
 ----------------------------------------------------------------
 qiime tools export --input-path asv/table-final.qza --output-path export/asv
+
 qiime tools export --input-path taxonomy/taxonomy.qza --output-path export/taxonomy
+
 qiime tools export --input-path asv/rep-seqs-final.qza --output-path export/sequences
+
 qiime tools export --input-path tree/rooted-tree.qza --output-path export/tree
+
 qiime tools export --input-path asv/denoising-stats.qza --output-path export/denoising
+
 qiime tools export --input-path diversity/core-metrics/rarefied_table.qza --output-path export/rarefied
+
 cp metadata/sample_metadata.tsv export/
+
 # Preparar taxonomia BIOM (ID y taxonomia; convertir linajes en listas).
+
 python - <<'PY'
 import csv
 with open('export/taxonomy/taxonomy.tsv') as f, open('export/taxonomy/biom-taxonomy.tsv','w',newline='') as out:
@@ -329,17 +354,25 @@ with open('export/taxonomy/taxonomy.tsv') as f, open('export/taxonomy/biom-taxon
     w.writerow(['#OTUID','taxonomy'])
     for row in r: w.writerow([row['Feature ID'],row['Taxon']])
 PY
+
 biom add-metadata -i export/asv/feature-table.biom -o export/asv/feature-table-taxonomy.biom --observation-metadata-fp export/taxonomy/biom-taxonomy.tsv --sc-separated taxonomy
+
 biom convert -i export/asv/feature-table-taxonomy.biom -o export/asv/feature-table-taxonomy.tsv --to-tsv --header-key taxonomy
+
 for METRIC in bray_curtis jaccard weighted_unifrac unweighted_unifrac; do
   qiime tools export --input-path "diversity/core-metrics/${METRIC}_distance_matrix.qza" --output-path "export/${METRIC}"
 done
+
 for METRIC in observed_features shannon evenness faith_pd; do
   qiime tools export --input-path "diversity/core-metrics/${METRIC}_vector.qza" --output-path "export/${METRIC}"
 done
+
 # R: utilizar tabla NO rarefactada para abundancia diferencial (ANCOM-BC2
 # u otro metodo composicional apropiado); conservar metadata por individuo.
 # STAMP: verificar formato de perfil taxonomico requerido por su version;
+# Se soluciona con 
+
+biom convert   -i export/asv/feature-table.biom   -o export/asv/feature-table-counts.tsv   --to-tsv
 # el TSV de BIOM no necesariamente es un perfil STAMP listo para importar.
 # MEGA: utilizar FASTA/arbol Newick, no la tabla BIOM.
 
