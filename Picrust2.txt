@@ -1,0 +1,408 @@
+# ================================================================
+# 14. INFERENCIA DEL POTENCIAL METABOLICO MEDIANTE PICRUSt2
+# ================================================================
+# Ejecutar dentro de una sesion de screen.
+# Utilizar la tabla final de ASVs NO rarefactada.
+# Conservar los triplicados biologicos como muestras independientes.
+# PICRUSt2 genera predicciones funcionales, no mediciones de actividad.
+# Version seleccionada: 2.6.3.
+
+
+
+conda activate picrust2
+
+# Verificar instalacion
+picrust2_pipeline.py --version
+picrust2_pipeline.py --help
+
+conda deactivate
+
+
+# ----------------------------------------------------------------
+# 14.2. PREPARACION DEL DIRECTORIO DE TRABAJO
+# ----------------------------------------------------------------
+
+conda activate qiime2-amplicon-2024.10
+
+cd ~/Escritorio/ejemplo_erik/qiime_16s_illumina
+
+mkdir -p picrust2/input/table \
+         picrust2/input/sequences \
+         picrust2/input/taxonomy \
+         picrust2/annotated \
+         picrust2/statistics \
+         picrust2/qc \
+         logs
+
+# No crear previamente picrust2/results.
+
+
+# ----------------------------------------------------------------
+# 14.3. EXPORTAR LOS ARTEFACTOS DE QIIME2
+# ----------------------------------------------------------------
+
+# Exportar tabla final de abundancias de ASVs (NO rarefactada).
+qiime tools export \
+  --input-path asv_trimmed/table-final.qza \
+  --output-path picrust2/input/table
+
+# Exportar secuencias representativas de las ASVs finales.
+qiime tools export \
+  --input-path asv_trimmed/rep-seqs-final.qza \
+  --output-path picrust2/input/sequences
+
+# Exportar taxonomia para interpretar posteriormente las
+# contribuciones funcionales de cada ASV.
+qiime tools export \
+  --input-path taxonomy/taxonomy.qza \
+  --output-path picrust2/input/taxonomy
+
+# Copiar metadatos experimentales.
+cp metadata/sample_metadata.tsv picrust2/input/
+
+
+# ----------------------------------------------------------------
+# 14.4. VALIDACION DE LOS ARCHIVOS DE ENTRADA
+# ----------------------------------------------------------------
+
+
+# QIIME2 puede exportar archivos BIOM sin un atributo
+# table-type reconocido por el validador de BIOM.
+# Corregir el atributo sin modificar las abundancias de las ASVs.
+
+biom convert \
+  -i picrust2/input/table/feature-table.biom \
+  -o picrust2/input/table/feature-table-validated.biom \
+  --to-hdf5 \
+  --table-type "OTU table"
+
+# Validar el BIOM corregido.
+biom validate-table \
+  -i picrust2/input/table/feature-table-validated.biom
+
+# Revisar su contenido.
+biom summarize-table \
+  -i picrust2/input/table/feature-table-validated.biom
+
+# Generar una copia legible para inspeccion manual.
+biom convert \
+  -i picrust2/input/table/feature-table-validated.biom \
+  -o picrust2/input/table/feature-table.tsv \
+  --to-tsv
+
+
+# Revisar las secuencias representativas.
+seqkit stats -a \
+  picrust2/input/sequences/dna-sequences.fasta
+
+# Generar una copia legible del BIOM para inspeccion manual.
+biom convert \
+  -i picrust2/input/table/feature-table.biom \
+  -o picrust2/input/table/feature-table.tsv \
+  --to-tsv
+
+# Comprobar que los identificadores del BIOM y FASTA coinciden.
+python - <<'PY'
+from biom import load_table
+from pathlib import Path
+
+table = load_table("picrust2/input/table/feature-table.biom")
+
+fasta_ids = [
+    line[1:].split()[0]
+    for line in Path(
+        "picrust2/input/sequences/dna-sequences.fasta"
+    ).read_text().splitlines()
+    if line.startswith(">")
+]
+
+biom_ids = set(table.ids(axis="observation"))
+fasta_set = set(fasta_ids)
+
+print("ASVs en BIOM:", len(biom_ids))
+print("ASVs en FASTA:", len(fasta_ids))
+print("Muestras:", table.shape[1])
+print("Lecturas totales:", int(table.sum()))
+print("ASVs solo en BIOM:", len(biom_ids - fasta_set))
+print("ASVs solo en FASTA:", len(fasta_set - biom_ids))
+
+assert len(fasta_ids) == len(fasta_set), "IDs duplicados en FASTA"
+assert biom_ids == fasta_set, "Los identificadores no coinciden"
+assert table.shape[1] == 9, "Numero inesperado de muestras"
+assert table.shape[0] == 172, "Numero inesperado de ASVs"
+assert table.sum() == 214957, "Frecuencia total inesperada"
+
+print("VALIDACION EXITOSA")
+PY
+
+# PAUSA: verificar que se obtienen:
+# 172 ASVs
+# 9 muestras
+# 214957 lecturas
+# 0 identificadores discordantes
+#
+# No continuar si la validacion falla.
+
+
+# ----------------------------------------------------------------
+# 14.5. ACTIVAR PICRUSt2
+# ----------------------------------------------------------------
+
+conda deactivate
+conda activate /opt/conda/envs/picrust2-2.6.3
+
+THREADS=24
+
+# Registrar versiones y dependencias.
+picrust2_pipeline.py --version > logs/picrust2-version.txt
+
+conda list --explicit > logs/picrust2-conda-explicit.txt
+
+
+# ----------------------------------------------------------------
+# 14.6. EJECUTAR PICRUSt2
+# ----------------------------------------------------------------
+
+# Se utilizara PICRUSt2-SC, la base de datos predeterminada
+# de PICRUSt2 a partir de la version 2.6.0.
+#
+# PICRUSt2 realiza su propio posicionamiento filogenetico.
+# No requiere el arbol construido mediante MAFFT/FastTree.
+# No requiere SILVA como entrada.
+#
+# --max_nsti 2: excluir ASVs con NSTI superior a 2.
+# --stratified: generar contribuciones funcionales por ASV.
+#
+# Aislar temporalmente las bibliotecas de R para evitar
+# los conflictos previamente detectados en Nautilus.
+
+(
+set -e
+set -o pipefail
+
+unset R_HOME
+
+export R_LIBS="$CONDA_PREFIX/lib/R/library"
+export R_LIBS_USER=NULL
+export R_LIBS_SITE=NULL
+
+export R_PROFILE_USER=/dev/null
+export R_ENVIRON_USER=/dev/null
+export R_PROFILE=/dev/null
+export R_ENVIRON=/dev/null
+
+# Verificar las dependencias de R.
+Rscript -e 'print(.libPaths()); library(castor)'
+
+# Evitar sobrescribir resultados previos.
+if [ -e picrust2/results ]; then
+    echo "ERROR: picrust2/results ya existe."
+    exit 1
+fi
+
+picrust2_pipeline.py \
+  -s picrust2/input/sequences/dna-sequences.fasta \
+  -i picrust2/input/table/feature-table.biom \
+  -o picrust2/results \
+  -p "$THREADS" \
+  --max_nsti 2 \
+  --stratified \
+  --verbose 2>&1 | tee logs/picrust2.log
+)
+
+# PAUSA: confirmar que PICRUSt2 termino correctamente.
+
+
+# ----------------------------------------------------------------
+# 14.7. INSPECCION DE RESULTADOS
+# ----------------------------------------------------------------
+
+find picrust2/results -type f | sort
+
+# Predicciones de ortologos KEGG (KO).
+zcat picrust2/results/KO_metagenome_out/pred_metagenome_unstrat.tsv.gz \
+  | head -n 10
+
+# Predicciones de enzimas (EC).
+zcat picrust2/results/EC_metagenome_out/pred_metagenome_unstrat.tsv.gz \
+  | head -n 10
+
+# Predicciones de rutas metabolicas MetaCyc.
+zcat picrust2/results/pathways_out/path_abun_unstrat.tsv.gz \
+  | head -n 10
+
+
+# ----------------------------------------------------------------
+# 14.8. EVALUACION DEL NSTI
+# ----------------------------------------------------------------
+
+# NSTI = Nearest Sequenced Taxon Index.
+# Cuanto menor sea el NSTI, mayor sera la proximidad filogenetica
+# respecto a los genomas de referencia.
+# No existe un umbral universal de confiabilidad.
+
+# NSTI individual de cada ASV.
+zcat picrust2/results/combined_marker_predicted_and_nsti.tsv.gz \
+  > picrust2/qc/NSTI_per_ASV.tsv
+
+# NSTI ponderado por muestra.
+zcat picrust2/results/KO_metagenome_out/weighted_nsti.tsv.gz \
+  > picrust2/qc/weighted_NSTI.tsv
+
+column -t -s $'\t' picrust2/qc/weighted_NSTI.tsv
+
+
+# ----------------------------------------------------------------
+# 14.9. EVALUAR LA PROPORCION DE LECTURAS REPRESENTADAS
+# ----------------------------------------------------------------
+
+# Determinar cuantas ASVs y lecturas originales estan representadas
+# en las predicciones funcionales de PICRUSt2.
+# Utilizar los IDs retenidos, no las abundancias normalizadas,
+# para calcular la proporcion de lecturas originales conservadas.
+
+python - <<'PY'
+import pandas as pd
+from biom import load_table
+
+original = load_table(
+    "picrust2/input/table/feature-table.biom"
+).to_dataframe(dense=True)
+
+normalized = pd.read_csv(
+    "picrust2/results/KO_metagenome_out/seqtab_norm.tsv.gz",
+    sep="\t",
+    index_col=0
+)
+
+retained = original.index.intersection(normalized.index)
+
+summary = pd.DataFrame({
+    "Original_reads": original.sum(axis=0),
+    "Represented_reads": original.loc[retained].sum(axis=0)
+})
+
+summary["Excluded_reads"] = (
+    summary["Original_reads"] - summary["Represented_reads"]
+)
+
+summary["Percentage_represented"] = (
+    100 * summary["Represented_reads"] / summary["Original_reads"]
+).round(2)
+
+summary.to_csv(
+    "picrust2/qc/reads_represented.tsv",
+    sep="\t",
+    index_label="SampleID"
+)
+
+print("ASVs originales:", len(original.index))
+print("ASVs representadas:", len(retained))
+print("ASVs excluidas:", len(original.index) - len(retained))
+print()
+print(summary.to_string())
+PY
+
+# PAUSA: revisar NSTI y porcentaje de lecturas representadas.
+# Comprobar que no existan diferencias sistematicas en la
+# representacion de ASVs entre TTR, ZER y ZSR.
+
+
+# ----------------------------------------------------------------
+# 14.10. AGREGAR DESCRIPCIONES FUNCIONALES
+# ----------------------------------------------------------------
+
+# KEGG Orthologs (KO).
+add_descriptions.py \
+  -i picrust2/results/KO_metagenome_out/pred_metagenome_unstrat.tsv.gz \
+  -m KO \
+  -o picrust2/annotated/KO_descriptions.tsv
+
+# Enzyme Commission (EC).
+add_descriptions.py \
+  -i picrust2/results/EC_metagenome_out/pred_metagenome_unstrat.tsv.gz \
+  -m EC \
+  -o picrust2/annotated/EC_descriptions.tsv
+
+# Rutas metabolicas MetaCyc.
+add_descriptions.py \
+  -i picrust2/results/pathways_out/path_abun_unstrat.tsv.gz \
+  -m METACYC \
+  -o picrust2/annotated/MetaCyc_descriptions.tsv
+
+
+# ----------------------------------------------------------------
+# 14.11. EXPORTAR CONTRIBUCIONES FUNCIONALES POR ASV
+# ----------------------------------------------------------------
+
+# Contribuciones a los ortologos KEGG.
+zcat picrust2/results/KO_metagenome_out/pred_metagenome_contrib.tsv.gz \
+  > picrust2/annotated/KO_contributions.tsv
+
+# Contribuciones a las actividades enzimaticas.
+zcat picrust2/results/EC_metagenome_out/pred_metagenome_contrib.tsv.gz \
+  > picrust2/annotated/EC_contributions.tsv
+
+# Contribuciones a las rutas metabolicas MetaCyc.
+zcat picrust2/results/pathways_out/path_abun_contrib.tsv.gz \
+  > picrust2/annotated/MetaCyc_contributions.tsv
+
+
+# ----------------------------------------------------------------
+# 14.12. REVISION FINAL
+# ----------------------------------------------------------------
+
+ls -lh picrust2/annotated/
+ls -lh picrust2/qc/
+
+# Numero de funciones predichas, descontando el encabezado.
+for FILE in picrust2/annotated/*_descriptions.tsv; do
+    printf '%s\t' "$(basename "$FILE")"
+    awk 'END {print NR-1}' "$FILE"
+done
+
+# Archivos principales para analisis estadistico y visualizacion:
+#
+# picrust2/annotated/KO_descriptions.tsv
+# picrust2/annotated/EC_descriptions.tsv
+# picrust2/annotated/MetaCyc_descriptions.tsv
+# picrust2/annotated/KO_contributions.tsv
+# picrust2/annotated/EC_contributions.tsv
+# picrust2/annotated/MetaCyc_contributions.tsv
+# picrust2/qc/weighted_NSTI.tsv
+# picrust2/qc/reads_represented.tsv
+# picrust2/input/sample_metadata.tsv
+# picrust2/input/taxonomy/taxonomy.tsv
+#
+# Mantener las nueve muestras independientes.
+# No rarefactar las abundancias funcionales predichas.
+# Realizar posteriormente el analisis estadistico en R.
+#
+# IMPORTANTE:
+# Las rutas predichas por defecto corresponden a MetaCyc.
+# Los KO no equivalen directamente a rutas metabolicas KEGG.
+
+
+# ----------------------------------------------------------------
+# 14.13. REFERENCIAS Y DOCUMENTACION
+# ----------------------------------------------------------------
+
+# Douglas et al. (2020).
+# PICRUSt2 for prediction of metagenome functions.
+# Nature Biotechnology.
+# DOI: 10.1038/s41587-020-0548-6
+#
+# Wright et al. (2025).
+# PICRUSt2-SC: an update to the reference database used
+# for functional prediction within PICRUSt2.
+# Bioinformatics.
+# DOI: 10.1093/bioinformatics/btaf269
+#
+# https://github.com/picrust/picrust2/wiki
+# https://github.com/picrust/picrust2/wiki/Full-Pipeline-Script
+# https://github.com/picrust/picrust2/wiki/Standard-PICRUSt2-output
+# https://bioconda.github.io/recipes/picrust2/README.html
+
+# ================================================================
+# FIN DE LA INFERENCIA FUNCIONAL MEDIANTE PICRUSt2
+# ================================================================
