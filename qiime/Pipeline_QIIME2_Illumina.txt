@@ -376,6 +376,22 @@ biom convert   -i export/asv/feature-table.biom   -o export/asv/feature-table-co
 # el TSV de BIOM no necesariamente es un perfil STAMP listo para importar.
 # MEGA: utilizar FASTA/arbol Newick, no la tabla BIOM.
 
+mkdir -p export/stamp
+
+biom convert \
+    -i export/asv/feature-table-taxonomy.biom \
+    -o export/stamp/taxonomy_stamp.biom \
+    --to-json
+
+cp export/sample_metadata.tsv export/stamp/
+
+biom summarize-table \
+    -i export/stamp/taxonomy_stamp.biom
+
+file export/stamp/taxonomy_stamp.biom
+
+
+
 13. REFERENCIAS Y LIMITACIONES
 ----------------------------------------------------------------
 Documentacion version 2024.10:
