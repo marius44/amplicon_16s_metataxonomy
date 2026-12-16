@@ -378,18 +378,135 @@ biom convert   -i export/asv/feature-table.biom   -o export/asv/feature-table-co
 
 mkdir -p export/stamp
 
-biom convert \
-    -i export/asv/feature-table-taxonomy.biom \
-    -o export/stamp/taxonomy_stamp.biom \
-    --to-json
+# PARA EXPORTAR PARA STAMP
+python - <<'PY'
 
-cp export/sample_metadata.tsv export/stamp/
+import csv
+import re
+from collections import defaultdict
 
-biom summarize-table \
-    -i export/stamp/taxonomy_stamp.biom
+# Archivos de entrada y salida
 
-file export/stamp/taxonomy_stamp.biom
+counts_file = "export/asv/feature-table-counts.tsv"
+taxonomy_file = "export/taxonomy/taxonomy.tsv"
+output_file = "export/stamp/taxonomy_genus.spf"
 
+# Leer taxonomia de SILVA
+
+taxonomy = {}
+
+with open(taxonomy_file) as f:
+
+    reader = csv.DictReader(f, delimiter="\t")
+
+    for row in reader:
+
+        asv = row["Feature ID"]
+
+        lineage = row["Taxon"].split(";")
+
+        cleaned = []
+
+        for taxon in lineage[:6]:
+
+            taxon = taxon.strip()
+
+            taxon = re.sub(r"^[dkpcofgs]__", "", taxon)
+
+            if not taxon:
+                taxon = "unclassified"
+
+            cleaned.append(taxon)
+
+        # Completar niveles ausentes
+
+        while len(cleaned) < 6:
+            cleaned.append("unclassified")
+
+        # Evitar descendientes clasificados de padres sin clasificar
+
+        for i in range(1, 6):
+            if cleaned[i-1].lower() == "unclassified":
+                cleaned[i] = "unclassified"
+
+        taxonomy[asv] = tuple(cleaned)
+
+# Leer matriz de abundancias
+
+profiles = {}
+total_input = 0
+n_asvs = 0
+
+with open(counts_file) as f:
+
+    reader = csv.reader(f, delimiter="\t")
+
+    header = next(reader)
+
+    if header[0].startswith("# Constructed"):
+        header = next(reader)
+
+    samples = header[1:]
+
+    for row in reader:
+
+        asv = row[0]
+
+        if asv not in taxonomy:
+            raise ValueError(f"ASV sin taxonomia: {asv}")
+
+        counts = [int(float(x)) for x in row[1:]]
+
+        lineage = taxonomy[asv]
+
+        if lineage not in profiles:
+            profiles[lineage] = [0] * len(samples)
+
+        for i, value in enumerate(counts):
+            profiles[lineage][i] += value
+
+        total_input += sum(counts)
+
+        n_asvs += 1
+
+# Escribir perfil STAMP
+
+with open(output_file, "w", newline="") as f:
+
+    writer = csv.writer(
+        f,
+        delimiter="\t",
+        lineterminator="\n"
+    )
+
+    writer.writerow([
+        "Domain",
+        "Phylum",
+        "Class",
+        "Order",
+        "Family",
+        "Genus"
+    ] + samples)
+
+    for lineage, counts in sorted(profiles.items()):
+        writer.writerow(list(lineage) + counts)
+
+# Verificacion
+
+total_output = sum(sum(x) for x in profiles.values())
+
+print("Archivo generado:", output_file)
+print("Muestras:", len(samples))
+print("ASVs originales:", n_asvs)
+print("Perfiles taxonomicos:", len(profiles))
+print("Lecturas originales:", total_input)
+print("Lecturas exportadas:", total_output)
+
+assert total_input == total_output, "Error: perdida de lecturas"
+
+print("Validacion correcta")
+
+PY
 
 
 13. REFERENCIAS Y LIMITACIONES
